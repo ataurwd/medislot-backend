@@ -6,6 +6,9 @@ import morgan from 'morgan';
 import { env } from './config/env';
 import { errorHandler } from './middlewares/error.middleware';
 import { authRoutes } from './modules/auth/auth.routes';
+import { doctorsRoutes } from './modules/doctors/doctors.routes';
+import { slotsRoutes } from './modules/slots/slots.routes';
+import { specialtiesRoutes } from './modules/specialties/specialties.routes';
 import { usersRoutes } from './modules/users/users.routes';
 import { AppError } from './utils/AppError';
 
@@ -37,6 +40,9 @@ export function createApp(): Application {
 
   app.use('/api/v1/auth', authRoutes);
   app.use('/api/v1/users', usersRoutes);
+  app.use('/api/v1/specialties', specialtiesRoutes);
+  app.use('/api/v1/doctors', doctorsRoutes);
+  app.use('/api/v1/slots', slotsRoutes);
 
   app.use((_req, _res, next) => {
     next(new AppError('Route not found', 404));
