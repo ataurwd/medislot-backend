@@ -5,6 +5,8 @@ import helmet from 'helmet';
 import morgan from 'morgan';
 import { env } from './config/env';
 import { errorHandler } from './middlewares/error.middleware';
+import { authRoutes } from './modules/auth/auth.routes';
+import { usersRoutes } from './modules/users/users.routes';
 import { AppError } from './utils/AppError';
 
 export function createApp(): Application {
@@ -32,6 +34,9 @@ export function createApp(): Application {
       timestamp: new Date().toISOString(),
     });
   });
+
+  app.use('/api/v1/auth', authRoutes);
+  app.use('/api/v1/users', usersRoutes);
 
   app.use((_req, _res, next) => {
     next(new AppError('Route not found', 404));
