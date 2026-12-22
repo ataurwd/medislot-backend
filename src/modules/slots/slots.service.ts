@@ -83,6 +83,71 @@ export async function createSlot(
   return { ...doc, _id: result.insertedId };
 }
 
+function toMinutes(time: string): number {
+  const [h, m] = time.split(':').map(Number);
+  return h * 60 + m;
+}
+
+function fromMinutes(total: number): string {
+  const h = Math.floor(total / 60);
+  const m = total % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+}
+
+export async function createBatchSlots(
+  doctorId: string,
+  input: { date: string; startAt: string; endAt: string; slotDurationMinutes?: number }
+): Promise<DoctorSlotDocument[]> {
+  if (!ObjectId.isValid(doctorId)) {
+    throw new AppError('Invalid doctor ID', 400);
+  }
+
+  const doctorObjectId = new ObjectId(doctorId);
+  const startMin = toMinutes(input.startAt);
+  const endMin = toMinutes(input.endAt);
+  const duration = input.slotDurationMinutes || 0;
+
+  await assertNoOverlap(doctorObjectId, input.date, input.startAt, input.endAt);
+
+  const now = new Date();
+  const slotsToInsert: DoctorSlotDocument[] = [];
+
+  if (duration <= 0 || endMin - startMin <= duration) {
+    slotsToInsert.push({
+      doctorId: doctorObjectId,
+      date: input.date,
+      startAt: input.startAt,
+      endAt: input.endAt,
+      status: 'Available',
+      createdAt: now,
+      updatedAt: now,
+    });
+  } else {
+    for (let cursor = startMin; cursor + duration <= endMin; cursor += duration) {
+      slotsToInsert.push({
+        doctorId: doctorObjectId,
+        date: input.date,
+        startAt: fromMinutes(cursor),
+        endAt: fromMinutes(cursor + duration),
+        status: 'Available',
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+  }
+
+  if (slotsToInsert.length === 0) {
+    throw new AppError('Selected sitting window is shorter than the slot duration', 400);
+  }
+
+  const db = getDB();
+  const result = await db.collection<DoctorSlotDocument>('doctor_slots').insertMany(slotsToInsert);
+  return slotsToInsert.map((doc, idx) => ({
+    ...doc,
+    _id: result.insertedIds[idx],
+  }));
+}
+
 export async function updateSlot(
   slotId: string,
   doctorId: string,
