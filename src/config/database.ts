@@ -1,5 +1,8 @@
+import dns from 'dns';
 import { Db, MongoClient } from 'mongodb';
 import { env } from './env';
+
+dns.setServers(['8.8.8.8', '1.1.1.1']);
 
 let client: MongoClient | null = null;
 let db: Db | null = null;
