@@ -19,3 +19,24 @@ export interface DoctorSlotDocument {
   createdAt: Date;
   updatedAt: Date;
 }
+
+export type AppointmentStatus =
+  | 'Pending'
+  | 'Approved'
+  | 'Rejected'
+  | 'Completed'
+  | 'Cancelled';
+
+export interface AppointmentDocument {
+  _id?: ObjectId;
+  patientId: ObjectId;
+  doctorId: ObjectId;
+  slotId: ObjectId;
+  date: string;
+  startAt: string;
+  endAt: string;
+  reason?: string;
+  status: AppointmentStatus;
+  createdAt: Date;
+  updatedAt: Date;
+}

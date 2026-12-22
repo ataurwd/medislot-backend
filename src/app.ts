@@ -5,6 +5,7 @@ import helmet from 'helmet';
 import morgan from 'morgan';
 import { env } from './config/env';
 import { errorHandler } from './middlewares/error.middleware';
+import { appointmentsRoutes } from './modules/appointments/appointments.routes';
 import { authRoutes } from './modules/auth/auth.routes';
 import { doctorsRoutes } from './modules/doctors/doctors.routes';
 import { slotsRoutes } from './modules/slots/slots.routes';
@@ -43,6 +44,7 @@ export function createApp(): Application {
   app.use('/api/v1/specialties', specialtiesRoutes);
   app.use('/api/v1/doctors', doctorsRoutes);
   app.use('/api/v1/slots', slotsRoutes);
+  app.use('/api/v1/appointments', appointmentsRoutes);
 
   app.use((_req, _res, next) => {
     next(new AppError('Route not found', 404));
