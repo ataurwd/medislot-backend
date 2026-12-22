@@ -10,7 +10,7 @@ const envSchema = z.object({
   DB_NAME: z.string().min(1).default('medislot'),
   JWT_SECRET: z.string().min(16, 'JWT_SECRET must be at least 16 characters').default('dev_jwt_secret_change_in_production_123'),
   JWT_EXPIRES_IN: z.string().default('7d'),
-  CLIENT_URL: z.string().url().default('http://localhost:3000'),
+  CLIENT_URL: z.string().min(1).default('http://localhost:3000'),
   GOOGLE_CLIENT_ID: z.string().optional().default(''),
 });
 

@@ -20,10 +20,18 @@ export function createApp(): Application {
 
   app.set('trust proxy', 1);
 
+  const allowedOrigins = env.CLIENT_URL.split(',').map((origin) => origin.trim());
+
   app.use(helmet());
   app.use(
     cors({
-      origin: env.CLIENT_URL,
+      origin: (origin, callback) => {
+        if (!origin || allowedOrigins.includes(origin)) {
+          callback(null, true);
+        } else {
+          callback(new Error('Not allowed by CORS'));
+        }
+      },
       credentials: true,
     })
   );
@@ -31,6 +39,14 @@ export function createApp(): Application {
   app.use(express.json({ limit: '1mb' }));
   app.use(express.urlencoded({ extended: true }));
   app.use(cookieParser());
+
+  app.get('/', (_req: Request, res: Response) => {
+    res.status(200).json({
+      success: true,
+      message: 'MediSlot Backend API is running',
+      health: '/api/v1/health',
+    });
+  });
 
   app.get('/api/v1/health', (_req: Request, res: Response) => {
     res.status(200).json({
