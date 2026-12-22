@@ -135,6 +135,7 @@ export async function updateDoctor(
   actor: { userId: string; role: UserRole },
   payload: {
     name?: string;
+    avatar?: string;
     doctorProfile?: Partial<NonNullable<UserDocument['doctorProfile']>>;
   }
 ): Promise<SafeUser> {
@@ -177,6 +178,9 @@ export async function updateDoctor(
 
   if (payload.name !== undefined) {
     updates.name = payload.name;
+  }
+  if (payload.avatar !== undefined) {
+    updates.avatar = payload.avatar || undefined;
   }
 
   const updated = await users.findOneAndUpdate(

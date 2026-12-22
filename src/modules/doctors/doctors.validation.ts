@@ -21,6 +21,7 @@ export const updateDoctorSchema = z.object({
   }),
   body: z.object({
     name: z.string().trim().min(2).max(80).optional(),
+    avatar: z.string().trim().url('Avatar must be a valid URL').optional().or(z.literal('')),
     doctorProfile: z
       .object({
         specialization: z.string().trim().min(2).max(60).optional(),
