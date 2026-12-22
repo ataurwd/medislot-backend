@@ -209,3 +209,47 @@ export async function deactivateDoctor(id: string): Promise<void> {
     throw new AppError('Doctor not found', 404);
   }
 }
+
+export async function getDoctorPatients(doctorId: string) {
+  if (!ObjectId.isValid(doctorId)) {
+    throw new AppError('Invalid doctor ID', 400);
+  }
+
+  const db = getDB();
+  const patients = await db
+    .collection('appointments')
+    .aggregate([
+      { $match: { doctorId: new ObjectId(doctorId) } },
+      { $sort: { createdAt: -1 } },
+      {
+        $group: {
+          _id: '$patientId',
+          totalAppointments: { $sum: 1 },
+          lastVisitDate: { $first: '$date' },
+          lastStatus: { $first: '$status' },
+        },
+      },
+      {
+        $lookup: {
+          from: 'users',
+          localField: '_id',
+          foreignField: '_id',
+          as: 'patient',
+        },
+      },
+      {
+        $project: {
+          _id: 1,
+          totalAppointments: 1,
+          lastVisitDate: 1,
+          lastStatus: 1,
+          name: { $arrayElemAt: ['$patient.name', 0] },
+          email: { $arrayElemAt: ['$patient.email', 0] },
+          avatar: { $arrayElemAt: ['$patient.avatar', 0] },
+        },
+      },
+    ])
+    .toArray();
+
+  return patients;
+}

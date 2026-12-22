@@ -38,3 +38,8 @@ export const deleteDoctor = asyncHandler(async (req: Request, res: Response) => 
   await doctorsService.deactivateDoctor(String(req.params.id));
   res.status(200).json({ success: true, message: 'Doctor deactivated' });
 });
+
+export const getMyPatients = asyncHandler(async (req: Request, res: Response) => {
+  const data = await doctorsService.getDoctorPatients(req.user!.userId);
+  res.status(200).json({ success: true, data });
+});

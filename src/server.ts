@@ -2,10 +2,12 @@ import http from 'http';
 import { createApp } from './app';
 import { closeDB, connectDB } from './config/database';
 import { env } from './config/env';
+import { initSocketServer } from './socket';
 
 async function bootstrap(): Promise<void> {
   const app = createApp();
   const server = http.createServer(app);
+  initSocketServer(server);
 
   try {
     await connectDB();

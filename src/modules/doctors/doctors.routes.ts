@@ -9,6 +9,13 @@ import { createDoctorSchema, updateDoctorSchema } from './doctors.validation';
 const router = Router();
 
 router.get('/', doctorsController.getDoctors);
+router.get(
+  '/me/patients',
+  verifyToken,
+  verifyActiveUser,
+  verifyRole('doctor'),
+  doctorsController.getMyPatients
+);
 router.get('/:id', doctorsController.getDoctorById);
 router.get('/:id/slots', slotsController.getDoctorSlots);
 

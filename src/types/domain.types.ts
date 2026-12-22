@@ -40,3 +40,22 @@ export interface AppointmentDocument {
   createdAt: Date;
   updatedAt: Date;
 }
+
+export interface ConversationDocument {
+  _id?: ObjectId;
+  appointmentId: ObjectId;
+  patientId: ObjectId;
+  doctorId: ObjectId;
+  lastMessage?: string;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface MessageDocument {
+  _id?: ObjectId;
+  conversationId: ObjectId;
+  senderId: ObjectId;
+  message: string;
+  isRead: boolean;
+  createdAt: Date;
+}
