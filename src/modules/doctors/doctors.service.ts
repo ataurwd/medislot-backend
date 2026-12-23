@@ -1,31 +1,39 @@
 import bcrypt from 'bcrypt';
-import { Filter, ObjectId, Sort } from 'mongodb';
+import { Filter, Sort } from 'mongodb';
 import { getDB } from '../../config/database';
 import { DoctorSlotDocument } from '../../types/domain.types';
-import { SafeUser, UserDocument, UserRole } from '../../types/user.types';
+import { DoctorProfile, SafeUser, UserDocument, UserRole } from '../../types/user.types';
 import { AppError } from '../../utils/AppError';
+import { buildMeta, escapeRegex, getPagination, toObjectId } from '../../utils/helpers';
 import { toSafeUser } from '../auth/auth.service';
 
-export interface ListDoctorsQuery {
+const usersCollection = () => getDB().collection<UserDocument>('users');
+
+/** Profile used when a doctor has none yet (e.g. a patient was just promoted to doctor). */
+export const DEFAULT_DOCTOR_PROFILE: DoctorProfile = {
+  specialization: 'General Care',
+  qualification: 'MBBS',
+  experience: 0,
+  bio: 'Profile pending completion.',
+  verificationStatus: 'pending',
+};
+
+/**
+ * Public doctor list with search, specialty filter, sort and pagination.
+ * By default only active + verified doctors are shown.
+ * includeAll=true (used by admin) shows every doctor.
+ */
+export async function listDoctors(query: {
   search?: string;
   specialty?: string;
   sort?: string;
-  page?: number;
-  limit?: number;
+  page?: unknown;
+  limit?: unknown;
   includeAll?: boolean;
-}
+}) {
+  const { page, limit, skip } = getPagination(query.page, query.limit, 9);
 
-export async function listDoctors(query: ListDoctorsQuery) {
-  const db = getDB();
-  const users = db.collection<UserDocument>('users');
-
-  const page = Math.max(1, Number(query.page) || 1);
-  const limit = Math.min(50, Math.max(1, Number(query.limit) || 9));
-  const skip = (page - 1) * limit;
-
-  const filter: Filter<UserDocument> = {
-    role: 'doctor',
-  };
+  const filter: Filter<UserDocument> = { role: 'doctor' };
 
   if (!query.includeAll) {
     filter.status = 'active';
@@ -37,8 +45,8 @@ export async function listDoctors(query: ListDoctorsQuery) {
   }
 
   if (query.search) {
-    const escaped = query.search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const regex = { $regex: escaped, $options: 'i' };
+    // case-insensitive "contains" search on several fields
+    const regex = { $regex: escapeRegex(query.search), $options: 'i' };
     filter.$or = [
       { name: regex },
       { 'doctorProfile.specialization': regex },
@@ -47,38 +55,23 @@ export async function listDoctors(query: ListDoctorsQuery) {
     ];
   }
 
-  const sortOrder: Sort =
+  const sort: Sort =
     query.sort === 'experience'
       ? { 'doctorProfile.experience': -1, createdAt: -1 }
       : { createdAt: -1 };
 
   const [docs, total] = await Promise.all([
-    users.find(filter).sort(sortOrder).skip(skip).limit(limit).toArray(),
-    users.countDocuments(filter),
+    usersCollection().find(filter).sort(sort).skip(skip).limit(limit).toArray(),
+    usersCollection().countDocuments(filter),
   ]);
 
-  return {
-    data: docs.map(toSafeUser),
-    meta: {
-      total,
-      page,
-      limit,
-      totalPages: Math.max(1, Math.ceil(total / limit)),
-    },
-  };
+  return { data: docs.map(toSafeUser), meta: buildMeta(total, page, limit) };
 }
 
-export async function getDoctorById(id: string): Promise<{
-  doctor: SafeUser;
-  slots: DoctorSlotDocument[];
-}> {
-  if (!ObjectId.isValid(id)) {
-    throw new AppError('Invalid doctor ID', 400);
-  }
-
-  const db = getDB();
-  const doctor = await db.collection<UserDocument>('users').findOne({
-    _id: new ObjectId(id),
+/** One doctor's public profile + their open (Available) slots. */
+export async function getDoctorById(id: string): Promise<{ doctor: SafeUser; slots: DoctorSlotDocument[] }> {
+  const doctor = await usersCollection().findOne({
+    _id: toObjectId(id, 'doctor ID'),
     role: 'doctor',
     status: 'active',
   });
@@ -87,38 +80,32 @@ export async function getDoctorById(id: string): Promise<{
     throw new AppError('Doctor not found', 404);
   }
 
-  const slots = await db
+  const slots = await getDB()
     .collection<DoctorSlotDocument>('doctor_slots')
     .find({ doctorId: doctor._id, status: 'Available' })
     .sort({ date: 1, startAt: 1 })
     .toArray();
 
-  return {
-    doctor: toSafeUser(doctor),
-    slots,
-  };
+  return { doctor: toSafeUser(doctor), slots };
 }
 
+/** Admin creates a doctor account. */
 export async function createDoctor(input: {
   name: string;
   email: string;
   password: string;
-  doctorProfile: NonNullable<UserDocument['doctorProfile']>;
+  doctorProfile: DoctorProfile;
 }): Promise<SafeUser> {
-  const db = getDB();
-  const users = db.collection<UserDocument>('users');
-
-  const existing = await users.findOne({ email: input.email });
+  const existing = await usersCollection().findOne({ email: input.email });
   if (existing) {
     throw new AppError('An account with this email already exists', 409);
   }
 
-  const passwordHash = await bcrypt.hash(input.password, 10);
   const now = new Date();
-  const doc: UserDocument = {
+  const doctor: UserDocument = {
     name: input.name,
     email: input.email,
-    passwordHash,
+    passwordHash: await bcrypt.hash(input.password, 10),
     role: 'doctor',
     status: 'active',
     doctorProfile: input.doctorProfile,
@@ -126,105 +113,72 @@ export async function createDoctor(input: {
     updatedAt: now,
   };
 
-  const result = await users.insertOne(doc);
-  return toSafeUser({ ...doc, _id: result.insertedId });
+  const result = await usersCollection().insertOne(doctor);
+  return toSafeUser({ ...doctor, _id: result.insertedId });
 }
 
+/**
+ * Update a doctor profile.
+ * - A doctor can update only their own profile.
+ * - An admin can update any doctor, and is the only one who can change verificationStatus.
+ */
 export async function updateDoctor(
   id: string,
   actor: { userId: string; role: UserRole },
-  payload: {
-    name?: string;
-    avatar?: string;
-    doctorProfile?: Partial<NonNullable<UserDocument['doctorProfile']>>;
-  }
+  payload: { name?: string; avatar?: string; doctorProfile?: Partial<DoctorProfile> }
 ): Promise<SafeUser> {
-  if (!ObjectId.isValid(id)) {
-    throw new AppError('Invalid doctor ID', 400);
-  }
+  const doctorId = toObjectId(id, 'doctor ID');
 
   if (actor.role !== 'admin' && actor.userId !== id) {
     throw new AppError('You do not have permission to update this doctor profile', 403);
   }
 
-  const db = getDB();
-  const users = db.collection<UserDocument>('users');
-  const existing = await users.findOne({ _id: new ObjectId(id), role: 'doctor' });
-
+  const existing = await usersCollection().findOne({ _id: doctorId, role: 'doctor' });
   if (!existing) {
     throw new AppError('Doctor not found', 404);
   }
 
-  const nextProfile = {
-    ...(existing.doctorProfile || {
-      specialization: 'General Care',
-      qualification: 'MBBS',
-      experience: 0,
-      bio: '',
-      verificationStatus: 'pending' as const,
-    }),
-    ...(payload.doctorProfile || {}),
-  };
+  const oldProfile = existing.doctorProfile || DEFAULT_DOCTOR_PROFILE;
+  const newProfile: DoctorProfile = { ...oldProfile, ...payload.doctorProfile };
 
-  // Only admins may change verificationStatus
-  if (actor.role !== 'admin' && existing.doctorProfile) {
-    nextProfile.verificationStatus = existing.doctorProfile.verificationStatus;
+  // A doctor must not be able to verify themselves
+  if (actor.role !== 'admin') {
+    newProfile.verificationStatus = oldProfile.verificationStatus;
   }
 
-  const updates: Partial<UserDocument> = {
-    doctorProfile: nextProfile,
-    updatedAt: new Date(),
-  };
+  const updates: Partial<UserDocument> = { doctorProfile: newProfile, updatedAt: new Date() };
+  if (payload.name !== undefined) updates.name = payload.name;
+  if (payload.avatar !== undefined) updates.avatar = payload.avatar || undefined;
 
-  if (payload.name !== undefined) {
-    updates.name = payload.name;
-  }
-  if (payload.avatar !== undefined) {
-    updates.avatar = payload.avatar || undefined;
-  }
-
-  const updated = await users.findOneAndUpdate(
-    { _id: existing._id },
+  const updated = await usersCollection().findOneAndUpdate(
+    { _id: doctorId },
     { $set: updates },
     { returnDocument: 'after' }
   );
 
-  if (!updated) {
-    throw new AppError('Doctor not found', 404);
-  }
-
-  return toSafeUser(updated);
+  return toSafeUser(updated!);
 }
 
+/** Admin "deletes" a doctor. We block the account instead of deleting it, so old appointments keep working. */
 export async function deactivateDoctor(id: string): Promise<void> {
-  if (!ObjectId.isValid(id)) {
-    throw new AppError('Invalid doctor ID', 400);
-  }
-
-  const db = getDB();
-  const result = await db
-    .collection<UserDocument>('users')
-    .updateOne(
-      { _id: new ObjectId(id), role: 'doctor' },
-      { $set: { status: 'blocked', updatedAt: new Date() } }
-    );
+  const result = await usersCollection().updateOne(
+    { _id: toObjectId(id, 'doctor ID'), role: 'doctor' },
+    { $set: { status: 'blocked', updatedAt: new Date() } }
+  );
 
   if (result.matchedCount === 0) {
     throw new AppError('Doctor not found', 404);
   }
 }
 
+/** All patients who booked with this doctor, with visit count and last visit. */
 export async function getDoctorPatients(doctorId: string) {
-  if (!ObjectId.isValid(doctorId)) {
-    throw new AppError('Invalid doctor ID', 400);
-  }
-
-  const db = getDB();
-  const patients = await db
+  return getDB()
     .collection('appointments')
     .aggregate([
-      { $match: { doctorId: new ObjectId(doctorId) } },
+      { $match: { doctorId: toObjectId(doctorId, 'doctor ID') } },
       { $sort: { createdAt: -1 } },
+      // One row per patient. Because we sorted newest first, $first = latest appointment.
       {
         $group: {
           _id: '$patientId',
@@ -233,27 +187,17 @@ export async function getDoctorPatients(doctorId: string) {
           lastStatus: { $first: '$status' },
         },
       },
-      {
-        $lookup: {
-          from: 'users',
-          localField: '_id',
-          foreignField: '_id',
-          as: 'patient',
-        },
-      },
+      { $lookup: { from: 'users', localField: '_id', foreignField: '_id', as: 'patient' } },
       {
         $project: {
-          _id: 1,
           totalAppointments: 1,
           lastVisitDate: 1,
           lastStatus: 1,
-          name: { $arrayElemAt: ['$patient.name', 0] },
-          email: { $arrayElemAt: ['$patient.email', 0] },
-          avatar: { $arrayElemAt: ['$patient.avatar', 0] },
+          name: { $first: '$patient.name' },
+          email: { $first: '$patient.email' },
+          avatar: { $first: '$patient.avatar' },
         },
       },
     ])
     .toArray();
-
-  return patients;
 }

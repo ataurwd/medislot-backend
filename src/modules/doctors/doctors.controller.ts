@@ -7,8 +7,8 @@ export const getDoctors = asyncHandler(async (req: Request, res: Response) => {
     search: req.query.search as string | undefined,
     specialty: req.query.specialty as string | undefined,
     sort: req.query.sort as string | undefined,
-    page: req.query.page ? Number(req.query.page) : 1,
-    limit: req.query.limit ? Number(req.query.limit) : 9,
+    page: req.query.page,
+    limit: req.query.limit,
     includeAll: req.query.includeAll === 'true',
   });
 
