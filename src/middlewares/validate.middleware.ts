@@ -1,8 +1,10 @@
 import { NextFunction, Request, Response } from 'express';
-import { AnyZodObject, ZodError } from 'zod';
+import { AnyZodObject } from 'zod';
 
 /**
- * Validates request body, query, and params against a Zod schema.
+ * Checks req.body / req.query / req.params against a Zod schema.
+ * - Valid   -> replaces them with the cleaned values (trimmed, lowercased, etc.) and continues.
+ * - Invalid -> passes the ZodError to errorHandler, which sends a 400 response.
  */
 export function validateRequest(schema: AnyZodObject) {
   return async (req: Request, _res: Response, next: NextFunction): Promise<void> => {
@@ -19,10 +21,6 @@ export function validateRequest(schema: AnyZodObject) {
 
       next();
     } catch (error) {
-      if (error instanceof ZodError) {
-        next(error);
-        return;
-      }
       next(error);
     }
   };
