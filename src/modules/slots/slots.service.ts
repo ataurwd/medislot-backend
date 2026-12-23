@@ -2,43 +2,43 @@ import { Filter, ObjectId } from 'mongodb';
 import { getDB } from '../../config/database';
 import { DoctorSlotDocument } from '../../types/domain.types';
 import { AppError } from '../../utils/AppError';
+import { toObjectId } from '../../utils/helpers';
 
-export async function getDoctorSlots(
-  doctorId: string,
-  options: { date?: string; status?: 'Available' | 'Booked' | 'all' } = {}
-): Promise<DoctorSlotDocument[]> {
-  if (!ObjectId.isValid(doctorId)) {
-    throw new AppError('Invalid doctor ID', 400);
-  }
+const slotsCollection = () => getDB().collection<DoctorSlotDocument>('doctor_slots');
 
-  const db = getDB();
-  const filter: Filter<DoctorSlotDocument> = {
-    doctorId: new ObjectId(doctorId),
-  };
+// Times are stored as "HH:mm" strings, e.g. "09:30".
+// "HH:mm" strings sort correctly as text ("09:30" < "10:00"), so we can compare them directly.
 
-  if (options.date) {
-    filter.date = options.date;
-  }
-
-  if (options.status !== 'all') {
-    filter.status = options.status || 'Available';
-  }
-
-  return db
-    .collection<DoctorSlotDocument>('doctor_slots')
-    .find(filter)
-    .sort({ date: 1, startAt: 1 })
-    .toArray();
+/** "09:30" -> 570 (minutes since midnight) */
+function toMinutes(time: string): number {
+  const [h, m] = time.split(':').map(Number);
+  return h * 60 + m;
 }
 
+/** 570 -> "09:30" */
+function fromMinutes(total: number): string {
+  const h = String(Math.floor(total / 60)).padStart(2, '0');
+  const m = String(total % 60).padStart(2, '0');
+  return `${h}:${m}`;
+}
+
+/** Builds a new "Available" slot document. */
+function newSlot(doctorId: ObjectId, date: string, startAt: string, endAt: string): DoctorSlotDocument {
+  const now = new Date();
+  return { doctorId, date, startAt, endAt, status: 'Available', createdAt: now, updatedAt: now };
+}
+
+/**
+ * Throws if the doctor already has a slot that overlaps [startAt, endAt) on this date.
+ * Two ranges overlap when: existing.start < new.end AND existing.end > new.start
+ */
 async function assertNoOverlap(
   doctorId: ObjectId,
   date: string,
   startAt: string,
   endAt: string,
-  excludeSlotId?: ObjectId
+  ignoreSlotId?: ObjectId
 ): Promise<void> {
-  const db = getDB();
   const query: Filter<DoctorSlotDocument> = {
     doctorId,
     date,
@@ -46,183 +46,127 @@ async function assertNoOverlap(
     endAt: { $gt: startAt },
   };
 
-  if (excludeSlotId) {
-    query._id = { $ne: excludeSlotId };
+  // When editing a slot, don't compare it with itself
+  if (ignoreSlotId) {
+    query._id = { $ne: ignoreSlotId };
   }
 
-  const conflict = await db.collection<DoctorSlotDocument>('doctor_slots').findOne(query);
+  const conflict = await slotsCollection().findOne(query);
   if (conflict) {
     throw new AppError('This time slot overlaps with an existing slot', 409);
   }
 }
 
+/** Finds a slot and checks it belongs to this doctor and is not booked yet. */
+async function findEditableSlot(slotId: string, doctorId: string): Promise<DoctorSlotDocument> {
+  const slot = await slotsCollection().findOne({ _id: toObjectId(slotId, 'slot ID') });
+
+  if (!slot) {
+    throw new AppError('Time slot not found', 404);
+  }
+  if (slot.doctorId.toString() !== doctorId) {
+    throw new AppError('You can only change your own time slots', 403);
+  }
+  if (slot.status !== 'Available') {
+    throw new AppError('Booked time slots cannot be changed', 409);
+  }
+
+  return slot;
+}
+
+/**
+ * Lists a doctor's slots, sorted by date and time.
+ * status: 'Available' (default), 'Booked', or 'all'
+ */
+export async function getDoctorSlots(
+  doctorId: string,
+  options: { date?: string; status?: 'Available' | 'Booked' | 'all' } = {}
+): Promise<DoctorSlotDocument[]> {
+  const filter: Filter<DoctorSlotDocument> = { doctorId: toObjectId(doctorId, 'doctor ID') };
+
+  if (options.date) {
+    filter.date = options.date;
+  }
+  if (options.status !== 'all') {
+    filter.status = options.status || 'Available';
+  }
+
+  return slotsCollection().find(filter).sort({ date: 1, startAt: 1 }).toArray();
+}
+
+/** Creates one slot. */
 export async function createSlot(
   doctorId: string,
   input: { date: string; startAt: string; endAt: string }
 ): Promise<DoctorSlotDocument> {
-  if (!ObjectId.isValid(doctorId)) {
-    throw new AppError('Invalid doctor ID', 400);
-  }
-
-  const doctorObjectId = new ObjectId(doctorId);
+  const doctorObjectId = toObjectId(doctorId, 'doctor ID');
   await assertNoOverlap(doctorObjectId, input.date, input.startAt, input.endAt);
 
-  const now = new Date();
-  const doc: DoctorSlotDocument = {
-    doctorId: doctorObjectId,
-    date: input.date,
-    startAt: input.startAt,
-    endAt: input.endAt,
-    status: 'Available',
-    createdAt: now,
-    updatedAt: now,
-  };
-
-  const db = getDB();
-  const result = await db.collection<DoctorSlotDocument>('doctor_slots').insertOne(doc);
-  return { ...doc, _id: result.insertedId };
+  const slot = newSlot(doctorObjectId, input.date, input.startAt, input.endAt);
+  const result = await slotsCollection().insertOne(slot);
+  return { ...slot, _id: result.insertedId };
 }
 
-function toMinutes(time: string): number {
-  const [h, m] = time.split(':').map(Number);
-  return h * 60 + m;
-}
-
-function fromMinutes(total: number): string {
-  const h = Math.floor(total / 60);
-  const m = total % 60;
-  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
-}
-
+/**
+ * Doctor publishes a sitting window, e.g. 09:00–11:00 with 30-minute slots.
+ * We split it into: 09:00–09:30, 09:30–10:00, 10:00–10:30, 10:30–11:00.
+ * If duration is 0 (or longer than the window), we create one single slot.
+ */
 export async function createBatchSlots(
   doctorId: string,
   input: { date: string; startAt: string; endAt: string; slotDurationMinutes?: number }
 ): Promise<DoctorSlotDocument[]> {
-  if (!ObjectId.isValid(doctorId)) {
-    throw new AppError('Invalid doctor ID', 400);
-  }
-
-  const doctorObjectId = new ObjectId(doctorId);
-  const startMin = toMinutes(input.startAt);
-  const endMin = toMinutes(input.endAt);
-  const duration = input.slotDurationMinutes || 0;
-
+  const doctorObjectId = toObjectId(doctorId, 'doctor ID');
   await assertNoOverlap(doctorObjectId, input.date, input.startAt, input.endAt);
 
-  const now = new Date();
-  const slotsToInsert: DoctorSlotDocument[] = [];
+  const start = toMinutes(input.startAt);
+  const end = toMinutes(input.endAt);
+  const duration = input.slotDurationMinutes || 0;
 
-  if (duration <= 0 || endMin - startMin <= duration) {
-    slotsToInsert.push({
-      doctorId: doctorObjectId,
-      date: input.date,
-      startAt: input.startAt,
-      endAt: input.endAt,
-      status: 'Available',
-      createdAt: now,
-      updatedAt: now,
-    });
+  const slots: DoctorSlotDocument[] = [];
+
+  if (duration <= 0 || end - start <= duration) {
+    slots.push(newSlot(doctorObjectId, input.date, input.startAt, input.endAt));
   } else {
-    for (let cursor = startMin; cursor + duration <= endMin; cursor += duration) {
-      slotsToInsert.push({
-        doctorId: doctorObjectId,
-        date: input.date,
-        startAt: fromMinutes(cursor),
-        endAt: fromMinutes(cursor + duration),
-        status: 'Available',
-        createdAt: now,
-        updatedAt: now,
-      });
+    for (let time = start; time + duration <= end; time += duration) {
+      slots.push(newSlot(doctorObjectId, input.date, fromMinutes(time), fromMinutes(time + duration)));
     }
   }
 
-  if (slotsToInsert.length === 0) {
-    throw new AppError('Selected sitting window is shorter than the slot duration', 400);
-  }
-
-  const db = getDB();
-  const result = await db.collection<DoctorSlotDocument>('doctor_slots').insertMany(slotsToInsert);
-  return slotsToInsert.map((doc, idx) => ({
-    ...doc,
-    _id: result.insertedIds[idx],
-  }));
+  const result = await slotsCollection().insertMany(slots);
+  return slots.map((slot, index) => ({ ...slot, _id: result.insertedIds[index] }));
 }
 
+/** Changes the date/time of an unbooked slot. */
 export async function updateSlot(
   slotId: string,
   doctorId: string,
   payload: { date?: string; startAt?: string; endAt?: string }
 ): Promise<DoctorSlotDocument> {
-  if (!ObjectId.isValid(slotId)) {
-    throw new AppError('Invalid slot ID', 400);
-  }
+  const existing = await findEditableSlot(slotId, doctorId);
 
-  const db = getDB();
-  const slots = db.collection<DoctorSlotDocument>('doctor_slots');
-  const existing = await slots.findOne({ _id: new ObjectId(slotId) });
+  // Use the new value if sent, otherwise keep the old one
+  const date = payload.date ?? existing.date;
+  const startAt = payload.startAt ?? existing.startAt;
+  const endAt = payload.endAt ?? existing.endAt;
 
-  if (!existing) {
-    throw new AppError('Time slot not found', 404);
-  }
-
-  if (existing.doctorId.toString() !== doctorId) {
-    throw new AppError('You can only modify your own time slots', 403);
-  }
-
-  if (existing.status !== 'Available') {
-    throw new AppError('Booked time slots cannot be modified', 409);
-  }
-
-  const nextDate = payload.date ?? existing.date;
-  const nextStart = payload.startAt ?? existing.startAt;
-  const nextEnd = payload.endAt ?? existing.endAt;
-
-  if (nextEnd <= nextStart) {
+  if (endAt <= startAt) {
     throw new AppError('End time must be after start time', 400);
   }
 
-  await assertNoOverlap(existing.doctorId, nextDate, nextStart, nextEnd, existing._id);
+  await assertNoOverlap(existing.doctorId, date, startAt, endAt, existing._id);
 
-  const updated = await slots.findOneAndUpdate(
+  const updated = await slotsCollection().findOneAndUpdate(
     { _id: existing._id },
-    {
-      $set: {
-        date: nextDate,
-        startAt: nextStart,
-        endAt: nextEnd,
-        updatedAt: new Date(),
-      },
-    },
+    { $set: { date, startAt, endAt, updatedAt: new Date() } },
     { returnDocument: 'after' }
   );
 
-  if (!updated) {
-    throw new AppError('Time slot not found', 404);
-  }
-
-  return updated;
+  return updated!;
 }
 
+/** Deletes an unbooked slot. */
 export async function deleteSlot(slotId: string, doctorId: string): Promise<void> {
-  if (!ObjectId.isValid(slotId)) {
-    throw new AppError('Invalid slot ID', 400);
-  }
-
-  const db = getDB();
-  const slots = db.collection<DoctorSlotDocument>('doctor_slots');
-  const existing = await slots.findOne({ _id: new ObjectId(slotId) });
-
-  if (!existing) {
-    throw new AppError('Time slot not found', 404);
-  }
-
-  if (existing.doctorId.toString() !== doctorId) {
-    throw new AppError('You can only delete your own time slots', 403);
-  }
-
-  if (existing.status !== 'Available') {
-    throw new AppError('Booked time slots cannot be deleted', 409);
-  }
-
-  await slots.deleteOne({ _id: existing._id });
+  const existing = await findEditableSlot(slotId, doctorId);
+  await slotsCollection().deleteOne({ _id: existing._id });
 }
