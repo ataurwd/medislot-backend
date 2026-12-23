@@ -8,8 +8,8 @@ import { errorHandler } from './middlewares/error.middleware';
 import { adminRoutes } from './modules/admin/admin.routes';
 import { appointmentsRoutes } from './modules/appointments/appointments.routes';
 import { authRoutes } from './modules/auth/auth.routes';
-import { conversationsRoutes } from './modules/conversations/conversations.routes';
 import { doctorsRoutes } from './modules/doctors/doctors.routes';
+import { notificationsRoutes } from './modules/notifications/notifications.routes';
 import { slotsRoutes } from './modules/slots/slots.routes';
 import { specialtiesRoutes } from './modules/specialties/specialties.routes';
 import { usersRoutes } from './modules/users/users.routes';
@@ -63,7 +63,7 @@ export function createApp(): Application {
   app.use('/api/v1/doctors', doctorsRoutes);
   app.use('/api/v1/slots', slotsRoutes);
   app.use('/api/v1/appointments', appointmentsRoutes);
-  app.use('/api/v1/conversations', conversationsRoutes);
+  app.use('/api/v1/notifications', notificationsRoutes);
   app.use('/api/v1/admin', adminRoutes);
 
   app.use((_req, _res, next) => {

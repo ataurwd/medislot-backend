@@ -6,6 +6,7 @@ import { DoctorProfile, SafeUser, UserDocument, UserRole } from '../../types/use
 import { AppError } from '../../utils/AppError';
 import { buildMeta, escapeRegex, getPagination, toObjectId } from '../../utils/helpers';
 import { toSafeUser } from '../auth/auth.service';
+import { notify } from '../notifications/notifications.service';
 
 const usersCollection = () => getDB().collection<UserDocument>('users');
 
@@ -114,6 +115,18 @@ export async function createDoctor(input: {
   };
 
   const result = await usersCollection().insertOne(doctor);
+
+  await notify({
+    userId: result.insertedId,
+    type: 'account',
+    title: 'Welcome to MediSlot',
+    message:
+      input.doctorProfile.verificationStatus === 'verified'
+        ? 'Your doctor account is ready and verified. Add your schedule so patients can book you.'
+        : 'Your doctor account is ready. An admin will verify your profile soon.',
+    link: '/doctor/profile',
+  });
+
   return toSafeUser({ ...doctor, _id: result.insertedId });
 }
 
@@ -155,6 +168,19 @@ export async function updateDoctor(
     { $set: updates },
     { returnDocument: 'after' }
   );
+
+  if (newProfile.verificationStatus !== oldProfile.verificationStatus) {
+    const verified = newProfile.verificationStatus === 'verified';
+    await notify({
+      userId: doctorId,
+      type: 'doctor_verification',
+      title: verified ? 'Profile verified' : 'Verification removed',
+      message: verified
+        ? 'An admin verified your profile. Patients can now find and book you.'
+        : 'An admin set your profile back to pending. Patients cannot book you until it is verified again.',
+      link: '/doctor/profile',
+    });
+  }
 
   return toSafeUser(updated!);
 }

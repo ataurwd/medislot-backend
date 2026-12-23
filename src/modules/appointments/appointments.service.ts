@@ -8,6 +8,7 @@ import {
 import { UserDocument, UserRole } from '../../types/user.types';
 import { AppError } from '../../utils/AppError';
 import { buildMeta, getPagination, toObjectId } from '../../utils/helpers';
+import { notify } from '../notifications/notifications.service';
 
 type Actor = { userId: string; role: UserRole };
 
@@ -33,6 +34,30 @@ async function releaseSlot(slotId: AppointmentDocument['slotId']) {
     { $set: { status: 'Available', updatedAt: new Date() } }
   );
 }
+
+/** Name for notification text. Never throws, so a lookup problem can't fail the main action. */
+async function getUserName(userId: AppointmentDocument['patientId']): Promise<string> {
+  try {
+    const user = await getDB()
+      .collection<UserDocument>('users')
+      .findOne({ _id: userId }, { projection: { name: 1 } });
+    return user?.name || 'A user';
+  } catch {
+    return 'A user';
+  }
+}
+
+/** "2026-12-24 at 10:00" — used in notification text. */
+function when(appointment: AppointmentDocument): string {
+  return `${appointment.date} at ${appointment.startAt}`;
+}
+
+/** What the patient is told when the doctor changes an appointment's status. */
+const PATIENT_STATUS_TEXT: Record<'Approved' | 'Rejected' | 'Completed', { title: string; verb: string }> = {
+  Approved: { title: 'Appointment approved', verb: 'approved' },
+  Rejected: { title: 'Appointment rejected', verb: 'rejected' },
+  Completed: { title: 'Appointment completed', verb: 'marked as completed' },
+};
 
 /**
  * Patient books a slot.
@@ -83,14 +108,25 @@ export async function bookAppointment(
     updatedAt: now,
   };
 
+  let saved: AppointmentDocument;
   try {
     const result = await appointmentsCollection().insertOne(appointment);
-    return { ...appointment, _id: result.insertedId };
+    saved = { ...appointment, _id: result.insertedId };
   } catch (error) {
     // Saving failed -> give the slot back so it isn't stuck as "Booked"
     await releaseSlot(slotId);
     throw error;
   }
+
+  await notify({
+    userId: doctorId,
+    type: 'appointment_requested',
+    title: 'New appointment request',
+    message: `${await getUserName(appointment.patientId)} requested an appointment on ${when(saved)}.`,
+    link: '/doctor/appointments',
+  });
+
+  return saved;
 }
 
 /** Paginated list of appointments, with doctor & patient names joined in. */
@@ -201,6 +237,15 @@ export async function updateAppointmentStatus(
     await releaseSlot(existing.slotId);
   }
 
+  const text = PATIENT_STATUS_TEXT[nextStatus];
+  await notify({
+    userId: existing.patientId,
+    type: 'appointment_status',
+    title: text.title,
+    message: `Dr. ${await getUserName(existing.doctorId)} ${text.verb} your appointment on ${when(existing)}.`,
+    link: '/patient/appointments',
+  });
+
   return updated!;
 }
 
@@ -232,6 +277,14 @@ export async function cancelAppointment(
   );
 
   await releaseSlot(existing.slotId);
+
+  await notify({
+    userId: existing.doctorId,
+    type: 'appointment_cancelled',
+    title: 'Appointment cancelled',
+    message: `${await getUserName(existing.patientId)} cancelled the appointment on ${when(existing)}.`,
+    link: '/doctor/appointments',
+  });
 
   return updated!;
 }

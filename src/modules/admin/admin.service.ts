@@ -7,6 +7,7 @@ import { buildMeta, escapeRegex, getPagination, toObjectId } from '../../utils/h
 import * as appointmentsService from '../appointments/appointments.service';
 import { toSafeUser } from '../auth/auth.service';
 import { DEFAULT_DOCTOR_PROFILE } from '../doctors/doctors.service';
+import { notify } from '../notifications/notifications.service';
 
 const usersCollection = () => getDB().collection<UserDocument>('users');
 
@@ -103,6 +104,16 @@ export async function updateUserRole(targetUserId: string, actorId: string, role
     { $set: updates },
     { returnDocument: 'after' }
   );
+
+  if (existing.role !== role) {
+    await notify({
+      userId,
+      type: 'account',
+      title: 'Your role was changed',
+      message: `An admin changed your account role from ${existing.role} to ${role}.`,
+      link: `/${role}`,
+    });
+  }
 
   return toSafeUser(updated!);
 }

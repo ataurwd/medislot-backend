@@ -41,21 +41,20 @@ export interface AppointmentDocument {
   updatedAt: Date;
 }
 
-export interface ConversationDocument {
-  _id?: ObjectId;
-  appointmentId: ObjectId;
-  patientId: ObjectId;
-  doctorId: ObjectId;
-  lastMessage?: string;
-  createdAt: Date;
-  updatedAt: Date;
-}
+export type NotificationType =
+  | 'appointment_requested'
+  | 'appointment_status'
+  | 'appointment_cancelled'
+  | 'doctor_verification'
+  | 'account';
 
-export interface MessageDocument {
+export interface NotificationDocument {
   _id?: ObjectId;
-  conversationId: ObjectId;
-  senderId: ObjectId;
+  userId: ObjectId;
+  type: NotificationType;
+  title: string;
   message: string;
+  link?: string;
   isRead: boolean;
   createdAt: Date;
 }
