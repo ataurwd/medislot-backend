@@ -1,54 +1,55 @@
-import { ObjectId } from 'mongodb';
 import { getDB } from '../../config/database';
 import { ConversationDocument, MessageDocument } from '../../types/domain.types';
 import { AppError } from '../../utils/AppError';
+import { toObjectId } from '../../utils/helpers';
 import { assertConversationMember } from '../conversations/conversations.service';
 
-export async function getMessages(conversationId: string, userId: string) {
-  await assertConversationMember(conversationId, userId);
+const messagesCollection = () => getDB().collection<MessageDocument>('messages');
 
-  const db = getDB();
-  const convObjId = new ObjectId(conversationId);
-  const userObjId = new ObjectId(userId);
-  const messagesCol = db.collection<MessageDocument>('messages');
+/**
+ * Returns all messages of a conversation (oldest first).
+ * Opening the chat also marks the other person's messages as read.
+ */
+export async function getMessages(conversationId: string, userId: string): Promise<MessageDocument[]> {
+  const conversation = await assertConversationMember(conversationId, userId);
 
-  await messagesCol.updateMany(
-    { conversationId: convObjId, senderId: { $ne: userObjId }, isRead: false },
+  await messagesCollection().updateMany(
+    { conversationId: conversation._id, senderId: { $ne: toObjectId(userId) }, isRead: false },
     { $set: { isRead: true } }
   );
 
-  return messagesCol.find({ conversationId: convObjId }).sort({ createdAt: 1 }).toArray();
+  return messagesCollection()
+    .find({ conversationId: conversation._id })
+    .sort({ createdAt: 1 })
+    .toArray();
 }
 
-export async function sendMessage(
-  conversationId: string,
-  senderId: string,
-  text: string
-): Promise<MessageDocument> {
-  const trimmed = text.trim();
-  if (!trimmed) {
+/**
+ * Saves a new message and updates the conversation's "lastMessage" preview.
+ * Used by both the REST API and Socket.IO.
+ */
+export async function sendMessage(conversationId: string, senderId: string, text: string): Promise<MessageDocument> {
+  const message = text.trim();
+  if (!message) {
     throw new AppError('Message text cannot be empty', 400);
   }
 
   const conversation = await assertConversationMember(conversationId, senderId);
-  const db = getDB();
   const now = new Date();
 
-  const messageDoc: MessageDocument = {
+  const doc: MessageDocument = {
     conversationId: conversation._id!,
-    senderId: new ObjectId(senderId),
-    message: trimmed,
+    senderId: toObjectId(senderId),
+    message,
     isRead: false,
     createdAt: now,
   };
 
-  const result = await db.collection<MessageDocument>('messages').insertOne(messageDoc);
-  await db
-    .collection<ConversationDocument>('conversations')
-    .updateOne(
-      { _id: conversation._id },
-      { $set: { lastMessage: trimmed, updatedAt: now } }
-    );
+  const result = await messagesCollection().insertOne(doc);
 
-  return { ...messageDoc, _id: result.insertedId };
+  await getDB()
+    .collection<ConversationDocument>('conversations')
+    .updateOne({ _id: conversation._id }, { $set: { lastMessage: message, updatedAt: now } });
+
+  return { ...doc, _id: result.insertedId };
 }

@@ -1,70 +1,53 @@
-import { ObjectId } from 'mongodb';
 import { getDB } from '../../config/database';
-import {
-  AppointmentDocument,
-  ConversationDocument,
-  MessageDocument,
-} from '../../types/domain.types';
+import { AppointmentDocument, ConversationDocument } from '../../types/domain.types';
 import { AppError } from '../../utils/AppError';
+import { toObjectId } from '../../utils/helpers';
 
-export async function assertConversationMember(
-  conversationId: string,
-  userId: string
-): Promise<ConversationDocument> {
-  if (!ObjectId.isValid(conversationId)) {
-    throw new AppError('Invalid conversation ID', 400);
-  }
+// One appointment = one conversation between that patient and that doctor.
 
-  const db = getDB();
-  const conversation = await db
-    .collection<ConversationDocument>('conversations')
-    .findOne({ _id: new ObjectId(conversationId) });
+const conversationsCollection = () => getDB().collection<ConversationDocument>('conversations');
+
+/** Is this user the patient or the doctor of this conversation/appointment? */
+function isParticipant(doc: { patientId: unknown; doctorId: unknown }, userId: string): boolean {
+  return String(doc.patientId) === userId || String(doc.doctorId) === userId;
+}
+
+/** Loads a conversation and throws 403 if the user is not part of it. */
+export async function assertConversationMember(conversationId: string, userId: string): Promise<ConversationDocument> {
+  const conversation = await conversationsCollection().findOne({
+    _id: toObjectId(conversationId, 'conversation ID'),
+  });
 
   if (!conversation) {
     throw new AppError('Conversation not found', 404);
   }
-
-  const isMember =
-    conversation.patientId.toString() === userId ||
-    conversation.doctorId.toString() === userId;
-
-  if (!isMember) {
+  if (!isParticipant(conversation, userId)) {
     throw new AppError('You do not have access to this conversation', 403);
   }
 
   return conversation;
 }
 
-export async function getOrCreateConversation(appointmentId: string, userId: string) {
-  if (!ObjectId.isValid(appointmentId)) {
-    throw new AppError('Invalid appointment ID', 400);
-  }
-
-  const db = getDB();
-  const appointment = await db
+/** Opens the chat for an appointment. Creates the conversation the first time. */
+export async function getOrCreateConversation(appointmentId: string, userId: string): Promise<ConversationDocument> {
+  const appointment = await getDB()
     .collection<AppointmentDocument>('appointments')
-    .findOne({ _id: new ObjectId(appointmentId) });
+    .findOne({ _id: toObjectId(appointmentId, 'appointment ID') });
 
   if (!appointment) {
     throw new AppError('Appointment not found', 404);
   }
-
-  const isParticipant =
-    appointment.patientId.toString() === userId ||
-    appointment.doctorId.toString() === userId;
-
-  if (!isParticipant) {
+  if (!isParticipant(appointment, userId)) {
     throw new AppError('You do not have access to this appointment conversation', 403);
   }
 
-  const conversations = db.collection<ConversationDocument>('conversations');
-  const existing = await conversations.findOne({ appointmentId: appointment._id });
+  const existing = await conversationsCollection().findOne({ appointmentId: appointment._id });
   if (existing) {
     return existing;
   }
 
   const now = new Date();
-  const newDoc: ConversationDocument = {
+  const conversation: ConversationDocument = {
     appointmentId: appointment._id!,
     patientId: appointment.patientId,
     doctorId: appointment.doctorId,
@@ -72,76 +55,53 @@ export async function getOrCreateConversation(appointmentId: string, userId: str
     updatedAt: now,
   };
 
-  const result = await conversations.insertOne(newDoc);
-  return { ...newDoc, _id: result.insertedId };
+  const result = await conversationsCollection().insertOne(conversation);
+  return { ...conversation, _id: result.insertedId };
 }
 
+/**
+ * All conversations of this user (newest first), with:
+ * - the other person's name
+ * - the appointment date/time
+ * - how many messages from the other person are unread
+ */
 export async function listMyConversations(userId: string) {
-  const db = getDB();
-  const userObjId = new ObjectId(userId);
+  const me = toObjectId(userId, 'user ID');
 
-  const conversations = await db
-    .collection<ConversationDocument>('conversations')
+  const conversations = await conversationsCollection()
     .aggregate([
-      {
-        $match: {
-          $or: [{ patientId: userObjId }, { doctorId: userObjId }],
-        },
-      },
+      { $match: { $or: [{ patientId: me }, { doctorId: me }] } },
       { $sort: { updatedAt: -1 } },
-      {
-        $lookup: {
-          from: 'users',
-          localField: 'patientId',
-          foreignField: '_id',
-          as: 'patient',
-        },
-      },
-      {
-        $lookup: {
-          from: 'users',
-          localField: 'doctorId',
-          foreignField: '_id',
-          as: 'doctor',
-        },
-      },
-      {
-        $lookup: {
-          from: 'appointments',
-          localField: 'appointmentId',
-          foreignField: '_id',
-          as: 'appointment',
-        },
-      },
+      { $lookup: { from: 'users', localField: 'patientId', foreignField: '_id', as: 'patient' } },
+      { $lookup: { from: 'users', localField: 'doctorId', foreignField: '_id', as: 'doctor' } },
+      { $lookup: { from: 'appointments', localField: 'appointmentId', foreignField: '_id', as: 'appointment' } },
       {
         $project: {
-          _id: 1,
           appointmentId: 1,
           patientId: 1,
           doctorId: 1,
           lastMessage: 1,
-          updatedAt: 1,
           createdAt: 1,
-          patientName: { $arrayElemAt: ['$patient.name', 0] },
-          doctorName: { $arrayElemAt: ['$doctor.name', 0] },
-          appointmentDate: { $arrayElemAt: ['$appointment.date', 0] },
-          appointmentStartAt: { $arrayElemAt: ['$appointment.startAt', 0] },
+          updatedAt: 1,
+          patientName: { $first: '$patient.name' },
+          doctorName: { $first: '$doctor.name' },
+          appointmentDate: { $first: '$appointment.date' },
+          appointmentStartAt: { $first: '$appointment.startAt' },
         },
       },
     ])
     .toArray();
 
-  const messagesCol = db.collection<MessageDocument>('messages');
-  const enriched = await Promise.all(
-    conversations.map(async (conv) => {
-      const unreadCount = await messagesCol.countDocuments({
-        conversationId: conv._id,
-        senderId: { $ne: userObjId },
+  // Add the unread count to each conversation
+  const messages = getDB().collection('messages');
+  return Promise.all(
+    conversations.map(async (conversation) => ({
+      ...conversation,
+      unreadCount: await messages.countDocuments({
+        conversationId: conversation._id,
+        senderId: { $ne: me },
         isRead: false,
-      });
-      return { ...conv, unreadCount };
-    })
+      }),
+    }))
   );
-
-  return enriched;
 }
