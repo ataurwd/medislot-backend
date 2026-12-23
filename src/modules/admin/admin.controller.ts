@@ -14,8 +14,8 @@ export const getUsers = asyncHandler(async (req: Request, res: Response) => {
     search: req.query.search as string | undefined,
     role: req.query.role as UserRole | undefined,
     status: req.query.status as UserStatus | undefined,
-    page: req.query.page ? Number(req.query.page) : 1,
-    limit: req.query.limit ? Number(req.query.limit) : 10,
+    page: req.query.page,
+    limit: req.query.limit,
   });
   res.status(200).json({
     success: true,
@@ -45,8 +45,8 @@ export const updateUserStatus = asyncHandler(async (req: Request, res: Response)
 export const getAppointments = asyncHandler(async (req: Request, res: Response) => {
   const result = await adminService.listAllAppointments({
     status: req.query.status as AppointmentStatus | undefined,
-    page: req.query.page ? Number(req.query.page) : 1,
-    limit: req.query.limit ? Number(req.query.limit) : 10,
+    page: req.query.page,
+    limit: req.query.limit,
   });
   res.status(200).json({
     success: true,

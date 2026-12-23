@@ -1,16 +1,20 @@
-import { Filter, ObjectId } from 'mongodb';
+import { Filter } from 'mongodb';
 import { getDB } from '../../config/database';
 import { AppointmentDocument, AppointmentStatus } from '../../types/domain.types';
 import { SafeUser, UserDocument, UserRole, UserStatus } from '../../types/user.types';
 import { AppError } from '../../utils/AppError';
+import { buildMeta, escapeRegex, getPagination, toObjectId } from '../../utils/helpers';
 import * as appointmentsService from '../appointments/appointments.service';
 import { toSafeUser } from '../auth/auth.service';
+import { DEFAULT_DOCTOR_PROFILE } from '../doctors/doctors.service';
 
+const usersCollection = () => getDB().collection<UserDocument>('users');
+
+/** Numbers for the admin dashboard. All counts run in parallel with Promise.all. */
 export async function getPlatformStats() {
-  const db = getDB();
-  const users = db.collection<UserDocument>('users');
-  const appointments = db.collection<AppointmentDocument>('appointments');
-  const specialties = db.collection('specialties');
+  const users = usersCollection();
+  const appointments = getDB().collection<AppointmentDocument>('appointments');
+  const specialties = getDB().collection('specialties');
 
   const [
     totalUsers,
@@ -50,111 +54,72 @@ export async function getPlatformStats() {
   };
 }
 
+/** Paginated user list with optional search (name/email), role and status filters. */
 export async function listUsers(options: {
   search?: string;
   role?: UserRole;
   status?: UserStatus;
-  page?: number;
-  limit?: number;
+  page?: unknown;
+  limit?: unknown;
 }) {
-  const db = getDB();
-  const users = db.collection<UserDocument>('users');
-
-  const page = Math.max(1, Number(options.page) || 1);
-  const limit = Math.min(50, Math.max(1, Number(options.limit) || 10));
-  const skip = (page - 1) * limit;
+  const { page, limit, skip } = getPagination(options.page, options.limit, 10);
 
   const filter: Filter<UserDocument> = {};
   if (options.role) filter.role = options.role;
   if (options.status) filter.status = options.status;
   if (options.search) {
-    const escaped = options.search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const regex = { $regex: escaped, $options: 'i' };
+    const regex = { $regex: escapeRegex(options.search), $options: 'i' };
     filter.$or = [{ name: regex }, { email: regex }];
   }
 
   const [docs, total] = await Promise.all([
-    users.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).toArray(),
-    users.countDocuments(filter),
+    usersCollection().find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).toArray(),
+    usersCollection().countDocuments(filter),
   ]);
 
-  return {
-    data: docs.map(toSafeUser),
-    meta: {
-      total,
-      page,
-      limit,
-      totalPages: Math.max(1, Math.ceil(total / limit)),
-    },
-  };
+  return { data: docs.map(toSafeUser), meta: buildMeta(total, page, limit) };
 }
 
-export async function updateUserRole(
-  targetUserId: string,
-  actorId: string,
-  role: UserRole
-): Promise<SafeUser> {
-  if (!ObjectId.isValid(targetUserId)) {
-    throw new AppError('Invalid user ID', 400);
-  }
+/** Change a user's role. When someone becomes a doctor, give them a default (unverified) profile. */
+export async function updateUserRole(targetUserId: string, actorId: string, role: UserRole): Promise<SafeUser> {
+  const userId = toObjectId(targetUserId, 'user ID');
 
   if (targetUserId === actorId && role !== 'admin') {
     throw new AppError('You cannot remove your own admin role', 400);
   }
 
-  const db = getDB();
-  const users = db.collection<UserDocument>('users');
-  const existing = await users.findOne({ _id: new ObjectId(targetUserId) });
-
+  const existing = await usersCollection().findOne({ _id: userId });
   if (!existing) {
     throw new AppError('User not found', 404);
   }
 
-  const updateSet: Partial<UserDocument> = {
-    role,
-    updatedAt: new Date(),
-  };
-
+  const updates: Partial<UserDocument> = { role, updatedAt: new Date() };
   if (role === 'doctor' && !existing.doctorProfile) {
-    updateSet.doctorProfile = {
-      specialization: 'General Care',
-      qualification: 'MBBS',
-      experience: 0,
-      bio: 'Profile pending completion.',
-      verificationStatus: 'pending',
-    };
+    updates.doctorProfile = DEFAULT_DOCTOR_PROFILE;
   }
 
-  const updated = await users.findOneAndUpdate(
-    { _id: existing._id },
-    { $set: updateSet },
+  const updated = await usersCollection().findOneAndUpdate(
+    { _id: userId },
+    { $set: updates },
     { returnDocument: 'after' }
   );
 
   return toSafeUser(updated!);
 }
 
-export async function updateUserStatus(
-  targetUserId: string,
-  actorId: string,
-  status: UserStatus
-): Promise<SafeUser> {
-  if (!ObjectId.isValid(targetUserId)) {
-    throw new AppError('Invalid user ID', 400);
-  }
+/** Block or unblock a user. An admin can't block themselves. */
+export async function updateUserStatus(targetUserId: string, actorId: string, status: UserStatus): Promise<SafeUser> {
+  const userId = toObjectId(targetUserId, 'user ID');
 
   if (targetUserId === actorId && status === 'blocked') {
     throw new AppError('You cannot block your own account', 400);
   }
 
-  const db = getDB();
-  const updated = await db
-    .collection<UserDocument>('users')
-    .findOneAndUpdate(
-      { _id: new ObjectId(targetUserId) },
-      { $set: { status, updatedAt: new Date() } },
-      { returnDocument: 'after' }
-    );
+  const updated = await usersCollection().findOneAndUpdate(
+    { _id: userId },
+    { $set: { status, updatedAt: new Date() } },
+    { returnDocument: 'after' }
+  );
 
   if (!updated) {
     throw new AppError('User not found', 404);
@@ -163,10 +128,7 @@ export async function updateUserStatus(
   return toSafeUser(updated);
 }
 
-export async function listAllAppointments(options: {
-  status?: AppointmentStatus;
-  page?: number;
-  limit?: number;
-}) {
+/** Admin sees every appointment — we reuse the normal list with role "admin" (no filter). */
+export async function listAllAppointments(options: { status?: AppointmentStatus; page?: unknown; limit?: unknown }) {
   return appointmentsService.listAppointments({ userId: '', role: 'admin' }, options);
 }
