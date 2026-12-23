@@ -47,6 +47,11 @@ async function getUserName(userId: AppointmentDocument['patientId']): Promise<st
   }
 }
 
+/** "Tariq Rahman" -> "Dr. Tariq Rahman"; names that already start with "Dr" are left as they are. */
+function withDoctorTitle(name: string): string {
+  return /^dr\.?\s/i.test(name) ? name : `Dr. ${name}`;
+}
+
 /** "14:30" -> "02:30 PM" (same 12-hour format the frontend shows). */
 function formatTime12h(time: string): string {
   const [hourText, minutes] = time.split(':');
@@ -254,7 +259,7 @@ export async function updateAppointmentStatus(
     userId: existing.patientId,
     type: 'appointment_status',
     title: text.title,
-    message: `Dr. ${await getUserName(existing.doctorId)} ${text.verb} your appointment on ${when(existing)}.`,
+    message: `${withDoctorTitle(await getUserName(existing.doctorId))} ${text.verb} your appointment on ${when(existing)}.`,
     link: '/patient/appointments',
   });
 
@@ -294,7 +299,8 @@ export async function cancelAppointment(
     userId: existing.doctorId,
     type: 'appointment_cancelled',
     title: 'Appointment cancelled',
-    message: `${await getUserName(existing.patientId)} cancelled the appointment on ${when(existing)}.`,
+    // Prefer the name typed at booking time (older appointments don't have it)
+    message: `${existing.patientName || (await getUserName(existing.patientId))} cancelled the appointment on ${when(existing)}.`,
     link: '/doctor/appointments',
   });
 
