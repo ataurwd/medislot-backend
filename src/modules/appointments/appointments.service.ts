@@ -47,9 +47,18 @@ async function getUserName(userId: AppointmentDocument['patientId']): Promise<st
   }
 }
 
-/** "2026-12-24 at 10:00" — used in notification text. */
+/** "14:30" -> "02:30 PM" (same 12-hour format the frontend shows). */
+function formatTime12h(time: string): string {
+  const [hourText, minutes] = time.split(':');
+  const hour = Number(hourText);
+  const suffix = hour >= 12 ? 'PM' : 'AM';
+  const hour12 = hour % 12 === 0 ? 12 : hour % 12;
+  return `${String(hour12).padStart(2, '0')}:${minutes} ${suffix}`;
+}
+
+/** "2026-12-24 at 02:30 PM" — used in notification text. */
 function when(appointment: AppointmentDocument): string {
-  return `${appointment.date} at ${appointment.startAt}`;
+  return `${appointment.date} at ${formatTime12h(appointment.startAt)}`;
 }
 
 /** What the patient is told when the doctor changes an appointment's status. */
@@ -68,7 +77,7 @@ const PATIENT_STATUS_TEXT: Record<'Approved' | 'Rejected' | 'Completed', { title
  */
 export async function bookAppointment(
   patientId: string,
-  input: { doctorId: string; slotId: string; reason?: string }
+  input: { doctorId: string; slotId: string; patientName: string; patientPhone: string; reason?: string }
 ): Promise<AppointmentDocument> {
   const doctorId = toObjectId(input.doctorId, 'doctor ID');
   const slotId = toObjectId(input.slotId, 'slot ID');
@@ -102,6 +111,8 @@ export async function bookAppointment(
     date: slot.date,
     startAt: slot.startAt,
     endAt: slot.endAt,
+    patientName: input.patientName.trim(),
+    patientPhone: input.patientPhone.trim(),
     reason: input.reason?.trim() || undefined,
     status: 'Pending',
     createdAt: now,
@@ -122,7 +133,7 @@ export async function bookAppointment(
     userId: doctorId,
     type: 'appointment_requested',
     title: 'New appointment request',
-    message: `${await getUserName(appointment.patientId)} requested an appointment on ${when(saved)}.`,
+    message: `${saved.patientName} (${saved.patientPhone}) requested an appointment on ${when(saved)}.`,
     link: '/doctor/appointments',
   });
 
@@ -156,7 +167,8 @@ export async function listAppointments(
           $addFields: {
             doctorName: { $first: '$doctor.name' },
             doctorSpecialty: { $first: '$doctor.doctorProfile.specialization' },
-            patientName: { $first: '$patient.name' },
+            // Name typed at booking time; older appointments fall back to the account name
+            patientName: { $ifNull: ['$patientName', { $first: '$patient.name' }] },
             patientEmail: { $first: '$patient.email' },
           },
         },

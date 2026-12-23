@@ -69,7 +69,10 @@ export async function listDoctors(query: {
   return { data: docs.map(toSafeUser), meta: buildMeta(total, page, limit) };
 }
 
-/** One doctor's public profile + their open (Available) slots. */
+/**
+ * One doctor's public profile + their slots.
+ * Booked slots are included too (status "Booked"), so patients can see they are taken.
+ */
 export async function getDoctorById(id: string): Promise<{ doctor: SafeUser; slots: DoctorSlotDocument[] }> {
   const doctor = await usersCollection().findOne({
     _id: toObjectId(id, 'doctor ID'),
@@ -83,7 +86,7 @@ export async function getDoctorById(id: string): Promise<{ doctor: SafeUser; slo
 
   const slots = await getDB()
     .collection<DoctorSlotDocument>('doctor_slots')
-    .find({ doctorId: doctor._id, status: 'Available' })
+    .find({ doctorId: doctor._id })
     .sort({ date: 1, startAt: 1 })
     .toArray();
 
@@ -211,6 +214,9 @@ export async function getDoctorPatients(doctorId: string) {
           totalAppointments: { $sum: 1 },
           lastVisitDate: { $first: '$date' },
           lastStatus: { $first: '$status' },
+          // Latest phone number the patient gave (null for bookings made before phone was required)
+          phone: { $max: '$patientPhone' },
+          lastPhone: { $first: '$patientPhone' },
         },
       },
       { $lookup: { from: 'users', localField: '_id', foreignField: '_id', as: 'patient' } },
@@ -219,6 +225,7 @@ export async function getDoctorPatients(doctorId: string) {
           totalAppointments: 1,
           lastVisitDate: 1,
           lastStatus: 1,
+          phone: { $ifNull: ['$lastPhone', '$phone'] },
           name: { $first: '$patient.name' },
           email: { $first: '$patient.email' },
           avatar: { $first: '$patient.avatar' },

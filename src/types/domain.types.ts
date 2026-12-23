@@ -35,6 +35,9 @@ export interface AppointmentDocument {
   date: string;
   startAt: string;
   endAt: string;
+  /** Contact details the patient entered for this booking. */
+  patientName?: string;
+  patientPhone?: string;
   reason?: string;
   status: AppointmentStatus;
   createdAt: Date;
