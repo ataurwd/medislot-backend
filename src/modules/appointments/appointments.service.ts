@@ -1,4 +1,4 @@
-import { Filter, ObjectId } from 'mongodb';
+import { Filter } from 'mongodb';
 import { getDB } from '../../config/database';
 import {
   AppointmentDocument,
@@ -7,22 +7,49 @@ import {
 } from '../../types/domain.types';
 import { UserDocument, UserRole } from '../../types/user.types';
 import { AppError } from '../../utils/AppError';
+import { buildMeta, getPagination, toObjectId } from '../../utils/helpers';
 
+type Actor = { userId: string; role: UserRole };
+
+const appointmentsCollection = () => getDB().collection<AppointmentDocument>('appointments');
+const slotsCollection = () => getDB().collection<DoctorSlotDocument>('doctor_slots');
+
+/**
+ * Which appointments can this user see?
+ * - patient -> only their own
+ * - doctor  -> only the ones assigned to them
+ * - admin   -> all (empty filter)
+ */
+function visibleTo(actor: Actor): Filter<AppointmentDocument> {
+  if (actor.role === 'patient') return { patientId: toObjectId(actor.userId) };
+  if (actor.role === 'doctor') return { doctorId: toObjectId(actor.userId) };
+  return {};
+}
+
+/** Makes a slot bookable again (used when an appointment is rejected or cancelled). */
+async function releaseSlot(slotId: AppointmentDocument['slotId']) {
+  await slotsCollection().updateOne(
+    { _id: slotId },
+    { $set: { status: 'Available', updatedAt: new Date() } }
+  );
+}
+
+/**
+ * Patient books a slot.
+ * 1. Check the doctor exists and is verified.
+ * 2. Mark the slot as "Booked" — but ONLY if it is still "Available".
+ *    This single atomic update stops two patients booking the same slot at the same time.
+ * 3. Create the appointment with status "Pending" (doctor must approve it).
+ */
 export async function bookAppointment(
   patientId: string,
   input: { doctorId: string; slotId: string; reason?: string }
 ): Promise<AppointmentDocument> {
-  if (!ObjectId.isValid(patientId) || !ObjectId.isValid(input.doctorId) || !ObjectId.isValid(input.slotId)) {
-    throw new AppError('Invalid identifier provided', 400);
-  }
+  const doctorId = toObjectId(input.doctorId, 'doctor ID');
+  const slotId = toObjectId(input.slotId, 'slot ID');
 
-  const db = getDB();
-  const doctorObjId = new ObjectId(input.doctorId);
-  const slotObjId = new ObjectId(input.slotId);
-  const patientObjId = new ObjectId(patientId);
-
-  const doctor = await db.collection<UserDocument>('users').findOne({
-    _id: doctorObjId,
+  const doctor = await getDB().collection<UserDocument>('users').findOne({
+    _id: doctorId,
     role: 'doctor',
     status: 'active',
     'doctorProfile.verificationStatus': 'verified',
@@ -33,26 +60,23 @@ export async function bookAppointment(
   }
 
   const now = new Date();
-  const slots = db.collection<DoctorSlotDocument>('doctor_slots');
-
-  // Atomic slot claim prevents concurrent double-booking
-  const claimedSlot = await slots.findOneAndUpdate(
-    { _id: slotObjId, doctorId: doctorObjId, status: 'Available' },
+  const slot = await slotsCollection().findOneAndUpdate(
+    { _id: slotId, doctorId, status: 'Available' },
     { $set: { status: 'Booked', updatedAt: now } },
     { returnDocument: 'after' }
   );
 
-  if (!claimedSlot) {
+  if (!slot) {
     throw new AppError('Selected time slot is no longer available', 409);
   }
 
-  const appointmentDoc: AppointmentDocument = {
-    patientId: patientObjId,
-    doctorId: doctorObjId,
-    slotId: slotObjId,
-    date: claimedSlot.date,
-    startAt: claimedSlot.startAt,
-    endAt: claimedSlot.endAt,
+  const appointment: AppointmentDocument = {
+    patientId: toObjectId(patientId),
+    doctorId,
+    slotId,
+    date: slot.date,
+    startAt: slot.startAt,
+    endAt: slot.endAt,
     reason: input.reason?.trim() || undefined,
     status: 'Pending',
     createdAt: now,
@@ -60,138 +84,82 @@ export async function bookAppointment(
   };
 
   try {
-    const result = await db
-      .collection<AppointmentDocument>('appointments')
-      .insertOne(appointmentDoc);
-    return { ...appointmentDoc, _id: result.insertedId };
+    const result = await appointmentsCollection().insertOne(appointment);
+    return { ...appointment, _id: result.insertedId };
   } catch (error) {
-    // Compensating release if appointment persistence fails
-    await slots.updateOne(
-      { _id: slotObjId },
-      { $set: { status: 'Available', updatedAt: new Date() } }
-    );
+    // Saving failed -> give the slot back so it isn't stuck as "Booked"
+    await releaseSlot(slotId);
     throw error;
   }
 }
 
+/** Paginated list of appointments, with doctor & patient names joined in. */
 export async function listAppointments(
-  actor: { userId: string; role: UserRole },
-  options: { status?: AppointmentStatus; page?: number; limit?: number } = {}
+  actor: Actor,
+  options: { status?: AppointmentStatus; page?: unknown; limit?: unknown } = {}
 ) {
-  const db = getDB();
-  const appointments = db.collection<AppointmentDocument>('appointments');
+  const { page, limit, skip } = getPagination(options.page, options.limit, 10);
 
-  const page = Math.max(1, Number(options.page) || 1);
-  const limit = Math.min(50, Math.max(1, Number(options.limit) || 10));
-  const skip = (page - 1) * limit;
-
-  const filter: Filter<AppointmentDocument> = {};
-  if (actor.role === 'patient') {
-    filter.patientId = new ObjectId(actor.userId);
-  } else if (actor.role === 'doctor') {
-    filter.doctorId = new ObjectId(actor.userId);
-  }
-
+  const filter = visibleTo(actor);
   if (options.status) {
     filter.status = options.status;
   }
 
-  const [docs, total] = await Promise.all([
-    appointments
+  const [data, total] = await Promise.all([
+    appointmentsCollection()
       .aggregate([
         { $match: filter },
         { $sort: { createdAt: -1 } },
         { $skip: skip },
         { $limit: limit },
+        // $lookup = SQL "JOIN": fetch the doctor and patient documents from "users"
+        { $lookup: { from: 'users', localField: 'doctorId', foreignField: '_id', as: 'doctor' } },
+        { $lookup: { from: 'users', localField: 'patientId', foreignField: '_id', as: 'patient' } },
+        // $lookup returns an array, so take the first element's fields
         {
-          $lookup: {
-            from: 'users',
-            localField: 'doctorId',
-            foreignField: '_id',
-            as: 'doctor',
+          $addFields: {
+            doctorName: { $first: '$doctor.name' },
+            doctorSpecialty: { $first: '$doctor.doctorProfile.specialization' },
+            patientName: { $first: '$patient.name' },
+            patientEmail: { $first: '$patient.email' },
           },
         },
-        {
-          $lookup: {
-            from: 'users',
-            localField: 'patientId',
-            foreignField: '_id',
-            as: 'patient',
-          },
-        },
-        {
-          $project: {
-            _id: 1,
-            patientId: 1,
-            doctorId: 1,
-            slotId: 1,
-            date: 1,
-            startAt: 1,
-            endAt: 1,
-            reason: 1,
-            status: 1,
-            createdAt: 1,
-            updatedAt: 1,
-            doctorName: { $arrayElemAt: ['$doctor.name', 0] },
-            doctorSpecialty: { $arrayElemAt: ['$doctor.doctorProfile.specialization', 0] },
-            patientName: { $arrayElemAt: ['$patient.name', 0] },
-            patientEmail: { $arrayElemAt: ['$patient.email', 0] },
-          },
-        },
+        // Don't send the full user documents (they contain password hashes)
+        { $project: { doctor: 0, patient: 0 } },
       ])
       .toArray(),
-    appointments.countDocuments(filter),
+    appointmentsCollection().countDocuments(filter),
   ]);
 
-  return {
-    data: docs,
-    meta: {
-      total,
-      page,
-      limit,
-      totalPages: Math.max(1, Math.ceil(total / limit)),
-    },
-  };
+  return { data, meta: buildMeta(total, page, limit) };
 }
 
-export async function getAppointmentStats(actor: { userId: string; role: UserRole }) {
-  const db = getDB();
-  const filter: Filter<AppointmentDocument> = {};
-
-  if (actor.role === 'patient') {
-    filter.patientId = new ObjectId(actor.userId);
-  } else if (actor.role === 'doctor') {
-    filter.doctorId = new ObjectId(actor.userId);
-  }
-
-  const grouped = await db
-    .collection<AppointmentDocument>('appointments')
+/** Counts appointments per status for the dashboard cards. */
+export async function getAppointmentStats(actor: Actor) {
+  const grouped = await appointmentsCollection()
     .aggregate<{ _id: AppointmentStatus; count: number }>([
-      { $match: filter },
+      { $match: visibleTo(actor) },
       { $group: { _id: '$status', count: { $sum: 1 } } },
     ])
     .toArray();
 
-  const counts = {
-    total: 0,
-    pending: 0,
-    approved: 0,
-    rejected: 0,
-    completed: 0,
-    cancelled: 0,
-  };
+  const counts = { total: 0, pending: 0, approved: 0, rejected: 0, completed: 0, cancelled: 0 };
 
   for (const item of grouped) {
-    counts.total += item.count;
     const key = item._id.toLowerCase() as keyof typeof counts;
-    if (key in counts) {
-      counts[key] = item.count;
-    }
+    counts[key] = item.count;
+    counts.total += item.count;
   }
 
   return counts;
 }
 
+/**
+ * Allowed status changes for a doctor:
+ *   Pending  -> Approved or Rejected
+ *   Approved -> Completed
+ * Anything else is not allowed.
+ */
 const ALLOWED_DOCTOR_TRANSITIONS: Record<AppointmentStatus, AppointmentStatus[]> = {
   Pending: ['Approved', 'Rejected'],
   Approved: ['Completed'],
@@ -200,18 +168,15 @@ const ALLOWED_DOCTOR_TRANSITIONS: Record<AppointmentStatus, AppointmentStatus[]>
   Cancelled: [],
 };
 
+/** Doctor approves / rejects / completes one of their appointments. */
 export async function updateAppointmentStatus(
   appointmentId: string,
   doctorId: string,
   nextStatus: 'Approved' | 'Rejected' | 'Completed'
 ): Promise<AppointmentDocument> {
-  if (!ObjectId.isValid(appointmentId)) {
-    throw new AppError('Invalid appointment ID', 400);
-  }
-
-  const db = getDB();
-  const appointments = db.collection<AppointmentDocument>('appointments');
-  const existing = await appointments.findOne({ _id: new ObjectId(appointmentId) });
+  const existing = await appointmentsCollection().findOne({
+    _id: toObjectId(appointmentId, 'appointment ID'),
+  });
 
   if (!existing) {
     throw new AppError('Appointment not found', 404);
@@ -221,43 +186,32 @@ export async function updateAppointmentStatus(
     throw new AppError('You can only update your own assigned appointments', 403);
   }
 
-  const allowedNext = ALLOWED_DOCTOR_TRANSITIONS[existing.status] || [];
-  if (!allowedNext.includes(nextStatus)) {
-    throw new AppError(
-      `Cannot transition appointment from ${existing.status} to ${nextStatus}`,
-      400
-    );
+  if (!ALLOWED_DOCTOR_TRANSITIONS[existing.status].includes(nextStatus)) {
+    throw new AppError(`Cannot change appointment from ${existing.status} to ${nextStatus}`, 400);
   }
 
-  const updated = await appointments.findOneAndUpdate(
+  const updated = await appointmentsCollection().findOneAndUpdate(
     { _id: existing._id },
     { $set: { status: nextStatus, updatedAt: new Date() } },
     { returnDocument: 'after' }
   );
 
+  // Rejected -> the slot becomes free for other patients
   if (nextStatus === 'Rejected') {
-    await db
-      .collection<DoctorSlotDocument>('doctor_slots')
-      .updateOne(
-        { _id: existing.slotId },
-        { $set: { status: 'Available', updatedAt: new Date() } }
-      );
+    await releaseSlot(existing.slotId);
   }
 
   return updated!;
 }
 
+/** Patient cancels their own Pending/Approved appointment. The slot becomes free again. */
 export async function cancelAppointment(
   appointmentId: string,
   patientId: string
 ): Promise<AppointmentDocument> {
-  if (!ObjectId.isValid(appointmentId)) {
-    throw new AppError('Invalid appointment ID', 400);
-  }
-
-  const db = getDB();
-  const appointments = db.collection<AppointmentDocument>('appointments');
-  const existing = await appointments.findOne({ _id: new ObjectId(appointmentId) });
+  const existing = await appointmentsCollection().findOne({
+    _id: toObjectId(appointmentId, 'appointment ID'),
+  });
 
   if (!existing) {
     throw new AppError('Appointment not found', 404);
@@ -271,18 +225,13 @@ export async function cancelAppointment(
     throw new AppError(`Cannot cancel an appointment that is already ${existing.status}`, 400);
   }
 
-  const updated = await appointments.findOneAndUpdate(
+  const updated = await appointmentsCollection().findOneAndUpdate(
     { _id: existing._id },
     { $set: { status: 'Cancelled', updatedAt: new Date() } },
     { returnDocument: 'after' }
   );
 
-  await db
-    .collection<DoctorSlotDocument>('doctor_slots')
-    .updateOne(
-      { _id: existing.slotId },
-      { $set: { status: 'Available', updatedAt: new Date() } }
-    );
+  await releaseSlot(existing.slotId);
 
   return updated!;
 }
