@@ -1,50 +1,26 @@
-import { ObjectId } from 'mongodb';
 import { getDB } from '../../config/database';
 import { SafeUser, UserDocument } from '../../types/user.types';
 import { AppError } from '../../utils/AppError';
+import { toObjectId } from '../../utils/helpers';
 import { toSafeUser } from '../auth/auth.service';
 
-export async function getUserProfile(userId: string): Promise<SafeUser> {
-  if (!ObjectId.isValid(userId)) {
-    throw new AppError('Invalid user identifier', 400);
-  }
+// Reading the profile is the same as /auth/me, so we reuse that function.
+export { getCurrentUser as getUserProfile } from '../auth/auth.service';
 
-  const db = getDB();
-  const user = await db
-    .collection<UserDocument>('users')
-    .findOne({ _id: new ObjectId(userId) });
-
-  if (!user) {
-    throw new AppError('User not found', 404);
-  }
-
-  return toSafeUser(user);
-}
-
+/** Updates the logged-in user's name and/or avatar. */
 export async function updateUserProfile(
   userId: string,
   payload: { name?: string; avatar?: string }
 ): Promise<SafeUser> {
-  if (!ObjectId.isValid(userId)) {
-    throw new AppError('Invalid user identifier', 400);
-  }
+  const updates: Partial<UserDocument> = { updatedAt: new Date() };
 
-  const updates: Partial<UserDocument> = {
-    updatedAt: new Date(),
-  };
+  if (payload.name !== undefined) updates.name = payload.name;
+  if (payload.avatar !== undefined) updates.avatar = payload.avatar || undefined;
 
-  if (payload.name !== undefined) {
-    updates.name = payload.name;
-  }
-  if (payload.avatar !== undefined) {
-    updates.avatar = payload.avatar || undefined;
-  }
-
-  const db = getDB();
-  const updated = await db
+  const updated = await getDB()
     .collection<UserDocument>('users')
     .findOneAndUpdate(
-      { _id: new ObjectId(userId) },
+      { _id: toObjectId(userId, 'user') },
       { $set: updates },
       { returnDocument: 'after' }
     );
